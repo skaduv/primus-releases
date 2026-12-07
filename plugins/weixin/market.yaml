@@ -5,7 +5,9 @@ description:
 category: office
 labels:
   - featured
-version: 1.0.0
+version: 1.0.1
+changelog:
+  zh: 修复在乾元 0.2.3–0.2.5 上启用插件后导致内核无法启动、微信消息回复失败的问题
 engines:
   primus: ">=0.2.3"
 icon: icon.svg

@@ -9,7 +9,7 @@ const readline = require("node:readline");
 
 const DEFAULT_BASE_URL = "https://ilinkai.weixin.qq.com";
 const DEFAULT_CDN_URL = "https://novac2c.cdn.weixin.qq.com/c2c";
-const CHANNEL_VERSION = "1.0.0";
+const CHANNEL_VERSION = "1.0.1";
 const MAX_TEXT_CHUNK = 2000;
 const MAX_SEEN_IDS = 500;
 const MAX_MEDIA_BYTES = 20 * 1024 * 1024;
