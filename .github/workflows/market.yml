@@ -35,8 +35,8 @@ concurrency:
 env:
   MARKET_REPO: skaduv/primus-releases
   MARKET_TAG: market
-  # 与生产客户端已合入的 M2 市场协议一致。升级时单独审核该版本的构建工具。
-  MARKET_TOOLING_REF: da4584b7bb18d6b160bf1dc1b62a63355dfc2eba
+  # 与生产客户端（v0.2.5）已合入的 M3 与消息渠道插件市场协议一致（ADR 0031）。升级时单独审核该版本的构建工具。
+  MARKET_TOOLING_REF: c9a0dd55cca773e5d2eee1e0c8e0e941a750629c
 
 jobs:
   plan:
