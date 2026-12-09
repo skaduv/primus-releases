@@ -4,12 +4,13 @@
 const crypto = require("node:crypto");
 const fs = require("node:fs");
 const http = require("node:http");
+const https = require("node:https");
 const path = require("node:path");
 const readline = require("node:readline");
 
 const DEFAULT_BASE_URL = "https://ilinkai.weixin.qq.com";
 const DEFAULT_CDN_URL = "https://novac2c.cdn.weixin.qq.com/c2c";
-const CHANNEL_VERSION = "1.0.1";
+const CHANNEL_VERSION = "1.0.2";
 const MAX_TEXT_CHUNK = 2000;
 const MAX_SEEN_IDS = 500;
 const MAX_MEDIA_BYTES = 20 * 1024 * 1024;
@@ -20,6 +21,8 @@ const DEFAULT_POLL_TIMEOUT_MS = 35000;
 const ALLOWED_WEIXIN_HOST_RE = /(?:^|\.)weixin\.qq\.com$/i;
 const POLL_FAILURE_THRESHOLD = 3;
 const NOTIFY_STOP_TIMEOUT_MS = 3000;
+const SEND_RETRY_ATTEMPTS = 3;
+const DEFAULT_SEND_RETRY_DELAY_MS = 500;
 
 // 状态提示文案（与前端 strings.ts 中 channelQrExpired / channelSessionExpired 等保持一致）
 const MSG_RECONNECTING = "正在连接微信…";
@@ -224,11 +227,141 @@ function normalizeBaseUrl(raw) {
 function assertSendOk(res) {
   if (!res || typeof res !== "object") return;
   if (res.ret !== undefined && res.ret !== 0) {
-    throw new Error(res.errmsg || `发送消息失败（错误码 ${res.ret}）`);
+    const err = new Error(res.errmsg || `发送消息失败（错误码 ${res.ret}）`);
+    err.isBusinessError = true;
+    err.ret = res.ret;
+    throw err;
   }
   if (res.errcode !== undefined && res.errcode !== 0) {
-    throw new Error(res.errmsg || `发送消息失败（错误码 ${res.errcode}）`);
+    const err = new Error(res.errmsg || `发送消息失败（错误码 ${res.errcode}）`);
+    err.isBusinessError = true;
+    err.errcode = res.errcode;
+    throw err;
   }
+}
+
+/** 展开 Node / undici `fetch failed` 的 cause 链，便于在渠道日志中定位真实网络错误（不含凭据）。 */
+function formatError(err) {
+  if (!err) return "未知错误";
+  if (typeof err === "string") return err;
+  const parts = [];
+  let cur = err;
+  for (let depth = 0; cur && depth < 4; depth++) {
+    const code = typeof cur.code === "string" && cur.code ? cur.code : "";
+    const msg = typeof cur.message === "string" && cur.message ? cur.message : "";
+    const label = code && msg && !msg.includes(code) ? `${code}: ${msg}` : msg || code;
+    if (label && !parts.includes(label)) parts.push(label);
+    cur = cur.cause;
+  }
+  return parts.length > 0 ? parts.join(" ← ") : String(err);
+}
+
+/** 是否属于可安全重试的传输层或服务端暂时性错误（非业务错误码、非 4xx 鉴权/参数错误）。 */
+function isRetryableSendError(err) {
+  if (!err || err.isBusinessError || err instanceof SyntaxError) return false;
+  if (err.message === "未登录") return false;
+  if (typeof err.status === "number") {
+    return err.status === 429 || err.status >= 500;
+  }
+  return true;
+}
+
+/** 是否是纯传输层失败（未收到 HTTP 状态码，如代理断开、keep-alive 失效或 undici 连接异常）。 */
+function isTransportError(err) {
+  return (
+    Boolean(err) &&
+    !err.isBusinessError &&
+    !(err instanceof SyntaxError) &&
+    typeof err.status !== "number" &&
+    err.message !== "未登录"
+  );
+}
+
+/** 使用 Node 原生 `node:https` 建立全新短连接直连回退（仅允许官方 weixin.qq.com HTTPS 端点）。 */
+function postDirectHttps(urlStr, headers, bodyText, timeoutMs, signal) {
+  return new Promise((resolve, reject) => {
+    let parsed;
+    try {
+      parsed = new URL(urlStr);
+    } catch (err) {
+      reject(err);
+      return;
+    }
+    if (parsed.protocol !== "https:" || !ALLOWED_WEIXIN_HOST_RE.test(parsed.hostname)) {
+      reject(new Error("无效的微信接口地址"));
+      return;
+    }
+    if (signal?.aborted) {
+      reject(Object.assign(new Error("请求已取消"), { name: "AbortError" }));
+      return;
+    }
+    const payload = Buffer.from(bodyText, "utf8");
+    let settled = false;
+    const finish = (err, value) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+      if (err) reject(err);
+      else resolve(value);
+    };
+    const req = https.request(
+      {
+        protocol: parsed.protocol,
+        hostname: parsed.hostname,
+        port: parsed.port || 443,
+        path: `${parsed.pathname}${parsed.search}`,
+        method: "POST",
+        agent: false,
+        headers: {
+          ...headers,
+          "Content-Length": String(payload.length),
+          Connection: "close",
+        },
+      },
+      (res) => {
+        const chunks = [];
+        let total = 0;
+        res.on("data", (chunk) => {
+          total += chunk.length;
+          if (total > 4 * 1024 * 1024) {
+            req.destroy(new Error("响应体超出上限"));
+            return;
+          }
+          chunks.push(chunk);
+        });
+        res.on("end", () => {
+          const status = res.statusCode ?? 0;
+          if (status < 200 || status >= 300) {
+            const err = new Error(`HTTP ${status}`);
+            err.status = status;
+            finish(err);
+            return;
+          }
+          const text = Buffer.concat(chunks).toString("utf8");
+          if (!text.trim()) {
+            finish(null, {});
+            return;
+          }
+          try {
+            finish(null, JSON.parse(text));
+          } catch (parseErr) {
+            finish(parseErr);
+          }
+        });
+        res.on("error", (err) => finish(err));
+      },
+    );
+    const onAbort = () => {
+      req.destroy(Object.assign(new Error("请求已取消"), { name: "AbortError" }));
+    };
+    const timer = setTimeout(() => {
+      req.destroy(Object.assign(new Error("请求超时"), { name: "AbortError" }));
+    }, timeoutMs);
+    signal?.addEventListener("abort", onAbort, { once: true });
+    req.on("error", (err) => finish(err));
+    req.end(payload);
+  });
 }
 
 function createTimeoutController(timeoutMs, parentSignal) {
@@ -285,6 +418,12 @@ class WeixinBridge {
   constructor(options = {}) {
     this.dataDir = options.dataDir || process.env.PRIMUS_CHANNEL_DATA_DIR || process.cwd();
     this.fetchImpl = options.fetch || globalThis.fetch;
+    this.httpsFallback =
+      options.httpsFallback !== undefined
+        ? options.httpsFallback
+        : this.fetchImpl === globalThis.fetch
+          ? postDirectHttps
+          : null;
     this.emit = options.emit || ((obj) => process.stdout.write(`${JSON.stringify(obj)}\n`));
     this.cdnUrl = (options.cdnUrl || DEFAULT_CDN_URL).replace(/\/+$/, "");
     this.credsPath = path.join(this.dataDir, "credentials.json");
@@ -296,6 +435,8 @@ class WeixinBridge {
     this.maxMediaBytes = options.maxMediaBytes ?? MAX_MEDIA_BYTES;
     this.pollRetryDelayMs = options.pollRetryDelayMs ?? 2000;
     this.pollBackoffMs = options.pollBackoffMs ?? 30000;
+    this.sendRetryAttempts = options.sendRetryAttempts ?? SEND_RETRY_ATTEMPTS;
+    this.sendRetryDelayMs = options.sendRetryDelayMs ?? DEFAULT_SEND_RETRY_DELAY_MS;
 
     this.creds = null;
     this.state = emptyState();
@@ -390,7 +531,7 @@ class WeixinBridge {
   /** 插件自身的提示回复：进入出站队列，不阻塞轮询，失败只记日志。 */
   queueNotice(userId, text) {
     void this.enqueueOutbound(() => this.sendReply(userId, text, [])).catch((err) => {
-      process.stderr.write(`[weixin] 发送提示失败：${err?.message || err}\n`);
+      process.stderr.write(`[weixin] 发送提示失败：${formatError(err)}\n`);
     });
   }
 
@@ -434,9 +575,25 @@ class WeixinBridge {
     this.emit({ type: "status", state, ...extra });
   }
 
+  buildApiHeaders(closeConnection) {
+    return {
+      "Content-Type": "application/json",
+      AuthorizationType: "ilink_bot_token",
+      Authorization: `Bearer ${this.creds.token}`,
+      "X-WECHAT-UIN": randomWechatUin(),
+      ...(closeConnection ? { Connection: "close" } : {}),
+    };
+  }
+
   async apiPost(endpoint, body, timeoutMs = 15000, signal) {
     if (!this.creds?.token) throw new Error("未登录");
     const url = `${normalizeBaseUrl(this.creds.baseUrl)}${endpoint}`;
+    // 除长轮询外的短请求一律使用 Connection: close，避免 Node 24 undici 复用 sendtyping 等刚被对端或代理关闭的半开连接
+    const closeConnection = endpoint !== "/ilink/bot/getupdates";
+    const bodyText = JSON.stringify({
+      ...body,
+      base_info: { channel_version: CHANNEL_VERSION },
+    });
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     const onOuterAbort = () => controller.abort();
@@ -445,16 +602,8 @@ class WeixinBridge {
       // Node 24 undici 禁止手动设 Content-Length，交由 fetch 自动计算
       const res = await this.fetchImpl(url, {
         method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          AuthorizationType: "ilink_bot_token",
-          Authorization: `Bearer ${this.creds.token}`,
-          "X-WECHAT-UIN": randomWechatUin(),
-        },
-        body: JSON.stringify({
-          ...body,
-          base_info: { channel_version: CHANNEL_VERSION },
-        }),
+        headers: this.buildApiHeaders(closeConnection),
+        body: bodyText,
         signal: controller.signal,
       });
       if (!res.ok) {
@@ -470,6 +619,49 @@ class WeixinBridge {
       clearTimeout(timer);
       signal?.removeEventListener("abort", onOuterAbort);
     }
+  }
+
+  /**
+   * 面向出站发送的可靠 POST：对传输层错误（fetch failed / ECONNRESET / UND_ERR_SOCKET）与 429/5xx
+   * 按指数退避重试（保持同一 body 与 client_id 实现服务端去重）；若 fetch 连续因传输层失败，
+   * 最后经原生 `node:https` 建立全新短连接直连回退（规避失效代理或 undici 连接池故障）。
+   */
+  async apiPostReliable(endpoint, body, timeoutMs = 15000, signal) {
+    const attempts = Math.max(1, this.sendRetryAttempts);
+    let lastErr = null;
+    for (let i = 0; i < attempts; i++) {
+      try {
+        return await this.apiPost(endpoint, body, timeoutMs, signal);
+      } catch (err) {
+        lastErr = err;
+        if (this.stopping || signal?.aborted || !isRetryableSendError(err)) {
+          throw err;
+        }
+        if (i + 1 < attempts) {
+          const delay = this.sendRetryDelayMs * 2 ** i;
+          if (delay > 0) await sleep(delay, signal);
+          if (this.stopping || signal?.aborted) throw err;
+        }
+      }
+    }
+    if (
+      this.httpsFallback &&
+      this.creds?.token &&
+      !this.stopping &&
+      !signal?.aborted &&
+      isTransportError(lastErr)
+    ) {
+      const url = `${normalizeBaseUrl(this.creds.baseUrl)}${endpoint}`;
+      const bodyText = JSON.stringify({
+        ...body,
+        base_info: { channel_version: CHANNEL_VERSION },
+      });
+      process.stderr.write(
+        `[weixin] ${endpoint} 经 fetch 连续失败（${formatError(lastErr)}），尝试直连回退\n`,
+      );
+      return await this.httpsFallback(url, this.buildApiHeaders(true), bodyText, timeoutMs, signal);
+    }
+    throw lastErr;
   }
 
   async startWithSaved() {
@@ -674,7 +866,7 @@ class WeixinBridge {
           degraded = true;
           this.emitStatus("error", {
             account: maskAccount(this.creds?.accountId),
-            message: `微信连接异常，正在自动重试（${err?.message || "网络错误"}）`,
+            message: `微信连接异常，正在自动重试（${formatError(err)}）`,
           });
         }
         const delay =
@@ -704,7 +896,7 @@ class WeixinBridge {
         try {
           await this.processInbound(msg, abort.signal, isPollActive);
         } catch (err) {
-          process.stderr.write(`[weixin] 处理入站消息失败：${err?.message || err}\n`);
+          process.stderr.write(`[weixin] 处理入站消息失败：${formatError(err)}\n`);
         }
       }
       if (!isPollActive()) return;
@@ -928,17 +1120,24 @@ class WeixinBridge {
   }
 
   async sendReply(userId, text, images = []) {
-    if (!this.creds?.token || !userId) return;
+    if (!this.creds?.token || !userId) {
+      process.stderr.write("[weixin] send_reply 跳过：未登录或缺少目标用户\n");
+      return;
+    }
     const contextToken = this.state.contextTokens[userId];
-    if (!contextToken) return;
+    if (!contextToken) {
+      process.stderr.write("[weixin] send_reply 跳过：缺少 context_token\n");
+      return;
+    }
 
     const clean = stripMarkdown(text || "");
     for (const chunk of chunkText(clean)) {
-      const res = await this.apiPost("/ilink/bot/sendmessage", {
+      const clientId = `primus:${Date.now()}-${crypto.randomBytes(4).toString("hex")}`;
+      const res = await this.apiPostReliable("/ilink/bot/sendmessage", {
         msg: {
           from_user_id: "",
           to_user_id: userId,
-          client_id: `primus:${Date.now()}-${crypto.randomBytes(4).toString("hex")}`,
+          client_id: clientId,
           message_type: 2,
           message_state: 2,
           context_token: contextToken,
@@ -976,7 +1175,7 @@ class WeixinBridge {
     const filekey = crypto.randomBytes(16).toString("hex");
     const rawfilemd5 = crypto.createHash("md5").update(raw).digest("hex");
 
-    const upRes = await this.apiPost("/ilink/bot/getuploadurl", {
+    const upRes = await this.apiPostReliable("/ilink/bot/getuploadurl", {
       filekey,
       media_type: 1,
       to_user_id: userId,
@@ -995,7 +1194,7 @@ class WeixinBridge {
     try {
       const cdnRes = await this.fetchImpl(cdnUrl, {
         method: "POST",
-        headers: { "Content-Type": "application/octet-stream" },
+        headers: { "Content-Type": "application/octet-stream", Connection: "close" },
         body: encrypted,
         signal: uploadTimeout.signal,
       });
@@ -1010,11 +1209,12 @@ class WeixinBridge {
     }
     if (!encryptedParam) return;
 
-    const sendRes = await this.apiPost("/ilink/bot/sendmessage", {
+    const clientId = `primus:${Date.now()}-${crypto.randomBytes(4).toString("hex")}`;
+    const sendRes = await this.apiPostReliable("/ilink/bot/sendmessage", {
       msg: {
         from_user_id: "",
         to_user_id: userId,
-        client_id: `primus:${Date.now()}-${crypto.randomBytes(4).toString("hex")}`,
+        client_id: clientId,
         message_type: 2,
         message_state: 2,
         context_token: contextToken,
@@ -1071,7 +1271,7 @@ class WeixinBridge {
           process.stderr.write(`[weixin] notifystop 返回错误码 ${res.ret}\n`);
         }
       } catch (err) {
-        process.stderr.write(`[weixin] notifystop 失败：${err?.message || err}\n`);
+        process.stderr.write(`[weixin] notifystop 失败：${formatError(err)}\n`);
       }
     }
     try {
@@ -1114,7 +1314,7 @@ class WeixinBridge {
             this.sendReply(cmd.conversationId, cmd.text, cmd.images),
           );
         } catch (err) {
-          process.stderr.write(`[weixin] send_reply 失败：${err?.message || err}\n`);
+          process.stderr.write(`[weixin] send_reply 失败：${formatError(err)}\n`);
         }
         break;
       case "logout":
@@ -1145,7 +1345,7 @@ function runCli() {
     try {
       const cmd = JSON.parse(trimmed);
       void bridge.handleCommand(cmd).catch((err) => {
-        process.stderr.write(`[weixin] 命令处理失败：${err?.message || err}\n`);
+        process.stderr.write(`[weixin] 命令处理失败：${formatError(err)}\n`);
       });
     } catch {}
   });
@@ -1167,6 +1367,8 @@ module.exports = {
   decryptAesEcb,
   enableEnvProxy,
   encryptAesEcb,
+  formatError,
+  isRetryableSendError,
   maskAccount,
   mergeSeenIds,
   parseValidBaseUrl,
