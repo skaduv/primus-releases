@@ -5,9 +5,9 @@ description:
 category: office
 labels:
   - featured
-version: 1.0.1
+version: 1.0.2
 changelog:
-  zh: 修复在乾元 0.2.3–0.2.5 上启用插件后导致内核无法启动、微信消息回复失败的问题
+  zh: 修复微信回复偶发 fetch failed 导致手机端收不到消息的问题（短连接避免半开复用、同 client_id 幂等重试与直连回退，并记录完整错误原因）
 engines:
   primus: ">=0.2.3"
 icon: icon.svg
