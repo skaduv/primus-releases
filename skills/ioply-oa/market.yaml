@@ -1,0 +1,10 @@
+title: { zh: 长三角物理研究中心 OA, en: IOPLY OA }
+description:
+  zh: 直连长三角物理研究中心泛微 OA，查询待办、考勤、合同、项目、会议室与发起审批流程。
+  en: Direct HTTP client for IOPLY Weaver e-cology 9 OA covering workflows, attendance, contracts, projects, meeting rooms, and approvals.
+category: office
+version: 1.0.0
+changelog:
+  zh: 首次上架。
+  en: Initial release.
+icon: icon.svg
