@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <defs>
+    <linearGradient id="feishu-bg" x1="8" y1="6" x2="56" y2="58" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#3370FF"/>
+      <stop offset="100%" stop-color="#1456F0"/>
+    </linearGradient>
+    <linearGradient id="feishu-wing" x1="16" y1="18" x2="48" y2="46" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="100%" stop-color="#D6E4FF"/>
+    </linearGradient>
+    <linearGradient id="feishu-accent" x1="22" y1="30" x2="50" y2="48" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#00D6B9"/>
+      <stop offset="100%" stop-color="#00B59D"/>
+    </linearGradient>
+  </defs>
+  <rect width="64" height="64" rx="16" fill="url(#feishu-bg)"/>
+  <path d="M16.5 18.5C25.5 20.4 33.8 25.3 40.6 31.8L25.4 39.2C20.2 33.6 17.1 26.4 16.5 18.5Z" fill="url(#feishu-wing)"/>
+  <path d="M47.8 25.4C41.8 28.4 36.1 32.3 31.2 36.9L25.4 39.2C29.4 43.3 35.1 45.6 41.3 45.2C45.3 44.9 48.7 42.3 50 38.6C51.4 34.4 50.6 29.4 47.8 25.4Z" fill="url(#feishu-accent)"/>
+  <path d="M18.2 44.4L25.4 39.2L31.2 36.9C27.4 41.2 22.9 44.1 18.2 44.4Z" fill="#FFFFFF" fill-opacity="0.9"/>
+</svg>
