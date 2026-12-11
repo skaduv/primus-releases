@@ -9,7 +9,7 @@ engines:
 changelog:
   zh: 精简为连接地址、账号、密码三项配置，并缩减说明文字。
   en: Simplified settings to cluster address, username, and password/token, and trimmed documentation.
-icon: icon.png
+icon: icon.svg
 runtime: node
 entry: index.mjs
 env:
