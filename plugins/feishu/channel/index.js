@@ -33,6 +33,8 @@ const FRAGMENT_TTL_MS = 15000;
 const DEFAULT_HTTP_TIMEOUT_MS = 15000;
 const DEFAULT_MEDIA_TIMEOUT_MS = 30000;
 const DEFAULT_PING_INTERVAL_MS = 120000;
+const DEFAULT_LIVENESS_TIMEOUT_MS = 30000;
+const DEFAULT_STABLE_CONNECTION_MS = 15000;
 const DEFAULT_HANDSHAKE_TIMEOUT_MS = 15000;
 const DEFAULT_RECONNECT_BASE_MS = 2000;
 const DEFAULT_RECONNECT_MAX_MS = 60000;
@@ -759,7 +761,8 @@ class FeishuBridge {
     this.maxMediaBytes = options.maxMediaBytes ?? MAX_MEDIA_BYTES;
     this.handshakeTimeoutMs = options.handshakeTimeoutMs ?? DEFAULT_HANDSHAKE_TIMEOUT_MS;
     this.pingIntervalMs = options.pingIntervalMs ?? DEFAULT_PING_INTERVAL_MS;
-    this.livenessTimeoutMs = options.livenessTimeoutMs ?? 0;
+    this.livenessTimeoutMs = options.livenessTimeoutMs ?? DEFAULT_LIVENESS_TIMEOUT_MS;
+    this.stableConnectionMs = options.stableConnectionMs ?? DEFAULT_STABLE_CONNECTION_MS;
     this.reconnectBaseMs = options.reconnectBaseMs ?? DEFAULT_RECONNECT_BASE_MS;
     this.reconnectMaxMs = options.reconnectMaxMs ?? DEFAULT_RECONNECT_MAX_MS;
     this.reconnectJitterMs = options.reconnectJitterMs ?? DEFAULT_RECONNECT_JITTER_MS;
@@ -772,6 +775,7 @@ class FeishuBridge {
     this.tokenInflight = null;
     this.outboundChain = Promise.resolve();
     this.inflightIds = new Set();
+    this.convResetGen = new Map();
     this.assembler = new FrameAssembler();
 
     this.authAbort = null;
@@ -1359,18 +1363,29 @@ class FeishuBridge {
 
       if (!isLoopActive()) return;
 
-      const result = await this.connectWsOnce(endpoint, abort.signal, isLoopActive, () => {
-        consecutiveFailures = 0;
-        if (!reportedConnected || degraded) {
-          reportedConnected = true;
-          degraded = false;
-          this.emitStatus("connected", { account: this.accountLabel() });
-        }
-      });
+      const result = await this.connectWsOnce(
+        endpoint,
+        abort.signal,
+        isLoopActive,
+        () => {
+          if (!reportedConnected && !degraded) {
+            reportedConnected = true;
+            this.emitStatus("connected", { account: this.accountLabel() });
+          }
+        },
+        () => {
+          consecutiveFailures = 0;
+          if (!reportedConnected || degraded) {
+            reportedConnected = true;
+            degraded = false;
+            this.emitStatus("connected", { account: this.accountLabel() });
+          }
+        },
+      );
 
       if (!isLoopActive()) return;
 
-      if (!result.opened) {
+      if (!result.opened || !result.verified) {
         consecutiveFailures++;
         if (consecutiveFailures >= WS_FAILURE_THRESHOLD && !degraded) {
           degraded = true;
@@ -1381,7 +1396,7 @@ class FeishuBridge {
         }
         await sleep(this.computeReconnectDelay(consecutiveFailures), abort.signal);
       } else {
-        // 已建立的连接断开，重置失败计数后迅速重连
+        // 已验证健康的连接偶发断开，迅速重连
         const delay = this.computeReconnectDelay(1);
         await sleep(delay, abort.signal);
       }
@@ -1398,10 +1413,10 @@ class FeishuBridge {
     return exp + jitter;
   }
 
-  connectWsOnce(endpoint, signal, isLoopActive, onOpenCallback) {
+  connectWsOnce(endpoint, signal, isLoopActive, onOpenCallback, onHealthyCallback) {
     return new Promise((resolve) => {
       if (signal.aborted || !isLoopActive()) {
-        resolve({ opened: false, error: new Error("连接已取消") });
+        resolve({ opened: false, verified: false, error: new Error("连接已取消") });
         return;
       }
 
@@ -1409,7 +1424,7 @@ class FeishuBridge {
       try {
         ws = new this.WebSocketImpl(endpoint.url);
       } catch (err) {
-        resolve({ opened: false, error: err });
+        resolve({ opened: false, verified: false, error: err });
         return;
       }
       try {
@@ -1420,9 +1435,25 @@ class FeishuBridge {
       this.assembler.clear();
 
       let opened = false;
+      let verified = false;
+      let stableTimer = null;
       let settled = false;
       let lastError = null;
       let currentPingMs = endpoint.pingIntervalMs || this.pingIntervalMs;
+
+      const clearStableTimer = () => {
+        if (stableTimer) {
+          clearTimeout(stableTimer);
+          stableTimer = null;
+        }
+      };
+
+      const markHealthy = () => {
+        if (settled || verified || !isLoopActive() || this.activeWs !== ws) return;
+        verified = true;
+        clearStableTimer();
+        onHealthyCallback?.();
+      };
 
       const sendFrame = (frameObj) => {
         if (this.activeWs !== ws || ws.readyState !== 1) return;
@@ -1440,15 +1471,18 @@ class FeishuBridge {
         }
       };
 
+      // 等待心跳响应期间不得被后续 ping 延后截止时间
       const armLiveness = () => {
         if (!this.livenessTimeoutMs || this.livenessTimeoutMs <= 0) return;
-        clearLiveness();
+        if (this.livenessTimer) return;
         this.livenessTimer = setTimeout(() => {
           this.livenessTimer = null;
-          try {
-            ws.close();
-          } catch {}
+          lastError = new Error("WebSocket 心跳超时");
+          finish();
         }, this.livenessTimeoutMs);
+        if (typeof this.livenessTimer.unref === "function") {
+          this.livenessTimer.unref();
+        }
       };
 
       const sendPingNow = () => {
@@ -1473,6 +1507,9 @@ class FeishuBridge {
           sendPingNow();
           schedulePing();
         }, currentPingMs);
+        if (typeof this.pingTimer.unref === "function") {
+          this.pingTimer.unref();
+        }
       };
 
       const handshakeTimer = setTimeout(() => {
@@ -1486,6 +1523,7 @@ class FeishuBridge {
         if (settled) return;
         settled = true;
         clearTimeout(handshakeTimer);
+        clearStableTimer();
         this.clearWsTimers();
         this.assembler.clear();
         signal.removeEventListener("abort", onAbort);
@@ -1499,7 +1537,7 @@ class FeishuBridge {
         try {
           if (ws.readyState === 0 || ws.readyState === 1) ws.close();
         } catch {}
-        resolve({ opened, error: lastError });
+        resolve({ opened, verified, error: lastError });
       };
 
       const onAbort = () => finish();
@@ -1512,6 +1550,12 @@ class FeishuBridge {
         opened = true;
         clearTimeout(handshakeTimer);
         onOpenCallback();
+        if (this.stableConnectionMs > 0) {
+          stableTimer = setTimeout(markHealthy, this.stableConnectionMs);
+          if (typeof stableTimer.unref === "function") {
+            stableTimer.unref();
+          }
+        }
         sendPingNow();
         schedulePing();
       };
@@ -1526,7 +1570,6 @@ class FeishuBridge {
 
       const onMessage = async (ev) => {
         if (settled || !isLoopActive()) return;
-        clearLiveness();
         try {
           const raw = ev?.data;
           let bytes = null;
@@ -1545,21 +1588,27 @@ class FeishuBridge {
           const headers = headersToMap(frame.headers);
 
           if (frame.method === FRAME_TYPE_CONTROL) {
-            if (headers.type === "pong" && frame.payload && frame.payload.byteLength > 0) {
-              try {
-                const pong = JSON.parse(textDecoder.decode(frame.payload));
-                if (typeof pong?.PingInterval === "number" && pong.PingInterval > 0) {
-                  currentPingMs = pong.PingInterval * 1000;
-                  schedulePing();
+            if (headers.type === "pong") {
+              clearLiveness();
+              markHealthy();
+              if (frame.payload && frame.payload.byteLength > 0) {
+                try {
+                  const pong = JSON.parse(textDecoder.decode(frame.payload));
+                  if (typeof pong?.PingInterval === "number" && pong.PingInterval > 0) {
+                    currentPingMs = pong.PingInterval * 1000;
+                    schedulePing();
+                  }
+                } catch (err) {
+                  process.stderr.write(`[feishu] 解析 pong 配置失败：${formatError(err)}\n`);
                 }
-              } catch (err) {
-                process.stderr.write(`[feishu] 解析 pong 配置失败：${formatError(err)}\n`);
               }
             }
             return;
           }
 
           if (frame.method === FRAME_TYPE_DATA && headers.type === "event") {
+            clearLiveness();
+            markHealthy();
             const merged = this.assembler.merge({
               messageId: headers.message_id || "",
               sum: headers.sum || "1",
@@ -1610,6 +1659,16 @@ class FeishuBridge {
   // 入站事件处理（严格本人 p2p 单聊 + 去重 + 文字/富文本/图片）
   // -------------------------------------------------------------------------
 
+  getConvGen(chatId) {
+    return this.convResetGen.get(chatId) || 0;
+  }
+
+  bumpConvGen(chatId) {
+    const next = this.getConvGen(chatId) + 1;
+    this.convResetGen.set(chatId, next);
+    return next;
+  }
+
   async processEvent(envelope, signal, isActive) {
     if (!envelope || typeof envelope !== "object") return false;
     if (envelope.header?.event_type !== "im.message.receive_v1") return false;
@@ -1638,11 +1697,29 @@ class FeishuBridge {
       return false;
     }
 
+    const msgType = typeof msg.message_type === "string" ? msg.message_type : "";
+    let parsedContent = null;
+    if (typeof msg.content === "string" && msg.content.trim()) {
+      try {
+        parsedContent = JSON.parse(msg.content);
+      } catch {
+        parsedContent = null;
+      }
+    }
+
+    // 收到 /new 时立即递增会话代数（不等待其他在途图片下载），让旧图片下载完后自动丢弃并清理文件
+    const isResetCmd =
+      msgType === "text" &&
+      typeof parsedContent?.text === "string" &&
+      parsedContent.text.trim() === "/new";
+    const convGen = isResetCmd ? this.bumpConvGen(chatId) : this.getConvGen(chatId);
+
     const stillValid = () =>
       !signal?.aborted &&
       !this.stopping &&
       Boolean(this.creds?.ownerOpenId) &&
       this.creds.ownerOpenId === ownerOpenId &&
+      this.getConvGen(chatId) === convGen &&
       (!isActive || isActive());
 
     if (dedupId) this.inflightIds.add(dedupId);
@@ -1653,16 +1730,6 @@ class FeishuBridge {
     };
 
     try {
-      const msgType = typeof msg.message_type === "string" ? msg.message_type : "";
-      let parsedContent = null;
-      if (typeof msg.content === "string" && msg.content.trim()) {
-        try {
-          parsedContent = JSON.parse(msg.content);
-        } catch {
-          parsedContent = null;
-        }
-      }
-
       if (msgType !== "text" && msgType !== "image" && msgType !== "post") {
         if (!stillValid()) return abandon();
         this.markSeen(dedupId);

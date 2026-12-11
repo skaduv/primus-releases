@@ -31,6 +31,7 @@ const DEFAULT_RECONNECT_BASE_MS = 1000;
 const DEFAULT_RECONNECT_MAX_MS = 60000;
 const DEFAULT_RECONNECT_JITTER_MS = 1000;
 const DEFAULT_LIVENESS_TIMEOUT_MS = 180000;
+const DEFAULT_STABLE_CONNECTION_MS = 15000;
 const SEND_RETRY_ATTEMPTS = 3;
 const DEFAULT_SEND_RETRY_DELAY_MS = 500;
 
@@ -198,8 +199,13 @@ function maskAccount(accountId) {
 function writeJsonAtomic(filePath, data) {
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
   const tmp = `${filePath}.${process.pid}.${Date.now()}.${crypto.randomBytes(4).toString("hex")}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(data, null, 2), { encoding: "utf8", mode: 0o600 });
-  fs.renameSync(tmp, filePath);
+  try {
+    fs.writeFileSync(tmp, JSON.stringify(data, null, 2), { encoding: "utf8", mode: 0o600 });
+    fs.renameSync(tmp, filePath);
+  } catch (err) {
+    removeFileQuiet(tmp);
+    throw err;
+  }
 }
 
 function readJsonSafe(filePath) {
@@ -435,6 +441,7 @@ class DingtalkBridge {
     this.reconnectMaxMs = options.reconnectMaxMs ?? DEFAULT_RECONNECT_MAX_MS;
     this.reconnectJitterMs = options.reconnectJitterMs ?? DEFAULT_RECONNECT_JITTER_MS;
     this.livenessTimeoutMs = options.livenessTimeoutMs ?? DEFAULT_LIVENESS_TIMEOUT_MS;
+    this.stableConnectionMs = options.stableConnectionMs ?? DEFAULT_STABLE_CONNECTION_MS;
     this.sendRetryAttempts = options.sendRetryAttempts ?? SEND_RETRY_ATTEMPTS;
     this.sendRetryDelayMs = options.sendRetryDelayMs ?? DEFAULT_SEND_RETRY_DELAY_MS;
     this.now = options.now || (() => Date.now());
@@ -444,6 +451,7 @@ class DingtalkBridge {
     this.tokenCache = null;
     this.tokenPromise = null;
     this.pendingPairings = new Map();
+    this.inflightIds = new Set();
     this.pairAttempt = 0;
     this.failedPairAttempts = 0;
 
@@ -483,8 +491,8 @@ class DingtalkBridge {
   }
 
   saveCreds(creds) {
-    this.creds = creds;
     writeJsonAtomic(this.credsPath, creds);
+    this.creds = creds;
   }
 
   saveState() {
@@ -924,22 +932,37 @@ class DingtalkBridge {
 
       if (!isActive()) return;
       const wsUrl = `${gateway.endpoint}?ticket=${encodeURIComponent(gateway.ticket)}`;
-      const outcome = await this.runSocketSession(wsUrl, abort.signal, isActive, () => {
-        consecutiveFailures = 0;
-        if (!reportedOnline || degraded) {
-          reportedOnline = true;
-          degraded = false;
-          if (this.creds?.ownerId) {
-            this.emitStatus("connected", { account: this.accountLabel() });
-          } else {
-            if (this.pairAttempt < 1) this.pairAttempt = 1;
-            this.emitStatus("need_pin", {
-              attempt: this.pairAttempt,
-              message: MSG_NEED_PAIR,
-            });
-          }
+      const emitOnline = () => {
+        if (this.creds?.ownerId) {
+          this.emitStatus("connected", { account: this.accountLabel() });
+        } else {
+          if (this.pairAttempt < 1) this.pairAttempt = 1;
+          this.emitStatus("need_pin", {
+            attempt: this.pairAttempt,
+            message: MSG_NEED_PAIR,
+          });
         }
-      });
+      };
+
+      const outcome = await this.runSocketSession(
+        wsUrl,
+        abort.signal,
+        isActive,
+        () => {
+          if (!reportedOnline && !degraded) {
+            reportedOnline = true;
+            emitOnline();
+          }
+        },
+        () => {
+          consecutiveFailures = 0;
+          if (!reportedOnline || degraded) {
+            reportedOnline = true;
+            degraded = false;
+            emitOnline();
+          }
+        },
+      );
 
       if (!isActive()) return;
       if (outcome.serverDisconnect) {
@@ -967,33 +990,50 @@ class DingtalkBridge {
     return Math.min(exp + jitter, this.reconnectMaxMs);
   }
 
-  runSocketSession(wsUrl, signal, isActive, onOpen) {
+  runSocketSession(wsUrl, signal, isActive, onOpen, onHealthy) {
     return new Promise((resolve) => {
       if (!isActive()) {
-        resolve({ serverDisconnect: false });
+        resolve({ serverDisconnect: false, healthy: false });
         return;
       }
       let ws;
       try {
         ws = new this.WebSocketImpl(wsUrl);
       } catch (err) {
-        resolve({ serverDisconnect: false, error: err });
+        resolve({ serverDisconnect: false, healthy: false, error: err });
         return;
       }
 
       this.socket = ws;
       let settled = false;
       let serverDisconnect = false;
+      let healthy = false;
+      let stableTimer = null;
       let lastError = null;
       let lastActivityAt = this.now();
+
+      const clearStableTimer = () => {
+        if (stableTimer) {
+          clearTimeout(stableTimer);
+          stableTimer = null;
+        }
+      };
+
+      const markHealthy = () => {
+        if (settled || healthy || !isActive() || this.socket !== ws) return;
+        healthy = true;
+        clearStableTimer();
+        onHealthy?.();
+      };
 
       const finish = () => {
         if (settled) return;
         settled = true;
+        clearStableTimer();
         this.clearLivenessTimer();
         signal?.removeEventListener("abort", onAbort);
         if (this.socket === ws) this.socket = null;
-        resolve({ serverDisconnect, error: lastError });
+        resolve({ serverDisconnect, healthy, error: lastError });
       };
 
       const onAbort = () => {
@@ -1033,14 +1073,27 @@ class DingtalkBridge {
         }
         lastActivityAt = this.now();
         onOpen();
+        if (this.stableConnectionMs > 0) {
+          stableTimer = setTimeout(markHealthy, this.stableConnectionMs);
+          if (typeof stableTimer.unref === "function") {
+            stableTimer.unref();
+          }
+        }
       });
 
       ws.addEventListener("message", (event) => {
         if (!isActive() || this.socket !== ws) return;
         lastActivityAt = this.now();
-        void this.handleWsMessage(ws, event?.data, signal, isActive, () => {
-          serverDisconnect = true;
-        }).catch((err) => {
+        void this.handleWsMessage(
+          ws,
+          event?.data,
+          signal,
+          isActive,
+          () => {
+            serverDisconnect = true;
+          },
+          markHealthy,
+        ).catch((err) => {
           process.stderr.write(`[dingtalk] 处理 Stream 帧失败：${formatError(err)}\n`);
         });
       });
@@ -1058,7 +1111,7 @@ class DingtalkBridge {
     });
   }
 
-  async handleWsMessage(ws, rawData, signal, isActive, markServerDisconnect) {
+  async handleWsMessage(ws, rawData, signal, isActive, markServerDisconnect, markHealthy) {
     const text = await decodeWsMessageData(rawData);
     if (!text?.trim()) return;
     let frame;
@@ -1074,6 +1127,7 @@ class DingtalkBridge {
 
     if (type === "SYSTEM") {
       if (topic === "ping") {
+        markHealthy?.();
         this.sendWsFrame(ws, {
           code: 200,
           headers: {
@@ -1105,6 +1159,7 @@ class DingtalkBridge {
     }
 
     if (type === "CALLBACK" && topic === STREAM_CALLBACK_TOPIC) {
+      markHealthy?.();
       // 立即 ACK，避免钉钉网关 60s 内重复推消息
       this.sendWsFrame(ws, {
         code: 200,
@@ -1151,8 +1206,21 @@ class DingtalkBridge {
       (!entry.sessionWebhookExpiredTime ||
         entry.sessionWebhookExpiredTime > this.now() + WEBHOOK_EXPIRY_MARGIN_MS)
     ) {
-      await this.postWebhookMarkdown(webhookUrl, DEFAULT_REPLY_TITLE, text);
-      return;
+      try {
+        await this.postWebhookMarkdown(webhookUrl, DEFAULT_REPLY_TITLE, text);
+        return;
+      } catch (err) {
+        if (
+          entry.senderId &&
+          (err?.isBusinessError || err?.status === 404 || err?.status === 410)
+        ) {
+          process.stderr.write(
+            `[dingtalk] 配对 webhook 不可用，回退主动发送：${formatError(err)}\n`,
+          );
+        } else {
+          throw err;
+        }
+      }
     }
     if (entry.senderId) {
       await this.batchSendToUser(
@@ -1224,7 +1292,17 @@ class DingtalkBridge {
         robotCode: entry.robotCode || this.creds.clientId,
         savedAt: new Date().toISOString(),
       };
-      this.saveCreds(nextCreds);
+      try {
+        this.saveCreds(nextCreds);
+      } catch (err) {
+        process.stderr.write(`[dingtalk] 保存绑定凭据失败：${formatError(err)}\n`);
+        this.pairAttempt = Math.max(1, this.pairAttempt) + 1;
+        this.emitStatus("need_pin", {
+          attempt: this.pairAttempt,
+          message: `保存绑定凭据失败（${formatError(err)}），请重试`,
+        });
+        return;
+      }
       if (entry.conversationId && isValidDingtalkWebhook(entry.sessionWebhook)) {
         this.state.webhooks[entry.conversationId] = {
           url: entry.sessionWebhook,
@@ -1278,7 +1356,9 @@ class DingtalkBridge {
 
     const senderId = extractSenderId(msg);
     if (!senderId || senderId !== this.creds.ownerId) return false;
-    if (msgId && this.state.seenIds.includes(msgId)) return false;
+    if (msgId && (this.state.seenIds.includes(msgId) || this.inflightIds.has(msgId))) {
+      return false;
+    }
 
     const stillValid = () =>
       !signal?.aborted &&
@@ -1308,6 +1388,7 @@ class DingtalkBridge {
       };
     }
 
+    if (msgId) this.inflightIds.add(msgId);
     const texts = [];
     const images = [];
     let hasUnsupported = false;
@@ -1318,84 +1399,88 @@ class DingtalkBridge {
       return false;
     };
 
-    const msgtype = typeof msg.msgtype === "string" ? msg.msgtype.trim() : "";
-    if (msgtype === "text") {
-      const content = typeof msg.text?.content === "string" ? msg.text.content.trim() : "";
-      if (content) texts.push(content);
-    } else if (msgtype === "picture") {
-      const content = resolveMessageContent(msg);
-      const downloadCode =
-        (typeof content?.downloadCode === "string" && content.downloadCode.trim()) ||
-        (typeof msg.picture?.downloadCode === "string" && msg.picture.downloadCode.trim()) ||
-        "";
-      if (downloadCode) {
-        const saved = await this.downloadImage(downloadCode, robotCode, signal);
-        if (saved) images.push(saved);
-        else imageFailures++;
-        if (!stillValid()) return abandon();
-      } else {
-        imageFailures++;
-      }
-    } else if (msgtype === "richText") {
-      const content = resolveMessageContent(msg);
-      const list = Array.isArray(content?.richText)
-        ? content.richText
-        : Array.isArray(msg.richText?.richTextList)
-          ? msg.richText.richTextList
-          : [];
-      let downloadAttempts = 0;
-      for (const item of list) {
-        if (!stillValid()) return abandon();
-        if (!item || typeof item !== "object") continue;
-        if (typeof item.text === "string" && item.text.trim()) {
-          texts.push(item.text.trim());
-        } else if (typeof item.downloadCode === "string" && item.downloadCode.trim()) {
-          const itemType = typeof item.type === "string" ? item.type.trim() : "";
-          if (itemType === "picture" || !itemType) {
-            if (downloadAttempts < MAX_RICHTEXT_IMAGES) {
-              downloadAttempts++;
-              const saved = await this.downloadImage(item.downloadCode.trim(), robotCode, signal);
-              if (saved) images.push(saved);
-              else imageFailures++;
-              if (!stillValid()) return abandon();
+    try {
+      const msgtype = typeof msg.msgtype === "string" ? msg.msgtype.trim() : "";
+      if (msgtype === "text") {
+        const content = typeof msg.text?.content === "string" ? msg.text.content.trim() : "";
+        if (content) texts.push(content);
+      } else if (msgtype === "picture") {
+        const content = resolveMessageContent(msg);
+        const downloadCode =
+          (typeof content?.downloadCode === "string" && content.downloadCode.trim()) ||
+          (typeof msg.picture?.downloadCode === "string" && msg.picture.downloadCode.trim()) ||
+          "";
+        if (downloadCode) {
+          const saved = await this.downloadImage(downloadCode, robotCode, signal);
+          if (saved) images.push(saved);
+          else imageFailures++;
+          if (!stillValid()) return abandon();
+        } else {
+          imageFailures++;
+        }
+      } else if (msgtype === "richText") {
+        const content = resolveMessageContent(msg);
+        const list = Array.isArray(content?.richText)
+          ? content.richText
+          : Array.isArray(msg.richText?.richTextList)
+            ? msg.richText.richTextList
+            : [];
+        let downloadAttempts = 0;
+        for (const item of list) {
+          if (!stillValid()) return abandon();
+          if (!item || typeof item !== "object") continue;
+          if (typeof item.text === "string" && item.text.trim()) {
+            texts.push(item.text.trim());
+          } else if (typeof item.downloadCode === "string" && item.downloadCode.trim()) {
+            const itemType = typeof item.type === "string" ? item.type.trim() : "";
+            if (itemType === "picture" || !itemType) {
+              if (downloadAttempts < MAX_RICHTEXT_IMAGES) {
+                downloadAttempts++;
+                const saved = await this.downloadImage(item.downloadCode.trim(), robotCode, signal);
+                if (saved) images.push(saved);
+                else imageFailures++;
+                if (!stillValid()) return abandon();
+              }
+            } else {
+              hasUnsupported = true;
             }
-          } else {
+          } else if (item.type && item.type !== "text") {
             hasUnsupported = true;
           }
-        } else if (item.type && item.type !== "text") {
-          hasUnsupported = true;
         }
+      } else {
+        hasUnsupported = true;
       }
-    } else {
-      hasUnsupported = true;
-    }
 
-    if (!stillValid()) return abandon();
+      if (!stillValid()) return abandon();
 
-    if (texts.length === 0 && images.length === 0) {
+      if (texts.length === 0 && images.length === 0) {
+        this.markSeen(msgId);
+        if (imageFailures > 0) {
+          this.queueNotice(conversationId, MSG_IMAGE_FAILED);
+        } else if (hasUnsupported) {
+          this.queueNotice(conversationId, MSG_UNSUPPORTED);
+        }
+        return true;
+      }
+
+      this.emit({
+        type: "inbound",
+        conversationId,
+        text: texts.join("\n"),
+        images,
+        source: "dingtalk",
+        untrusted: true,
+        ...(imageFailures > 0 ? { imageFailures } : {}),
+      });
       this.markSeen(msgId);
       if (imageFailures > 0) {
-        this.queueNotice(conversationId, MSG_IMAGE_FAILED);
-      } else if (hasUnsupported) {
-        this.queueNotice(conversationId, MSG_UNSUPPORTED);
+        this.queueNotice(conversationId, `有 ${imageFailures} 张图片接收失败，请重新发送。`);
       }
       return true;
+    } finally {
+      if (msgId) this.inflightIds.delete(msgId);
     }
-
-    this.emit({
-      type: "inbound",
-      conversationId,
-      text: texts.join("\n"),
-      images,
-      source: "dingtalk",
-      untrusted: true,
-      ...(imageFailures > 0 ? { imageFailures } : {}),
-    });
-    this.markSeen(msgId);
-    if (imageFailures > 0) {
-      this.queueNotice(conversationId, `有 ${imageFailures} 张图片接收失败，请重新发送。`);
-    }
-    return true;
   }
 
   async readLimitedBody(res, maxBytes, signal) {
