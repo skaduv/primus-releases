@@ -12,7 +12,7 @@ plugins/
    └─ extensions/ skills/ prompts/ themes/   可选：Core 包约定目录
 ```
 
-当前上架微信（ClawBot）（`weixin`，消息渠道插件，要求乾元 `>=0.2.3`）。
+当前上架微信（ClawBot）（`weixin`，消息渠道插件，要求乾元 `>=0.2.3`）、Linear（`linear`，远程 OAuth MCP 插件，要求乾元 `>=0.2.5`）、Notion（`notion`，远程 OAuth MCP 插件，要求乾元 `>=0.2.5`）与 Obsidian（`obsidian`，官方核心技能插件，要求乾元 `>=0.2.5`）。
 
 ## 约束与审查
 

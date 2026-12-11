@@ -1,0 +1,20 @@
+title:
+  zh: Notion
+  en: Notion
+description:
+  zh: 连接 Notion 官方远程 MCP，搜索、阅读、创建与编辑页面、数据库和项目知识库
+  en: Connect to the official hosted Notion MCP server to search, read, create, and update pages, databases, and workspace docs
+category: office
+labels:
+  - featured
+version: 1.0.0
+changelog:
+  zh: 首次上架：接入 Notion 官方远程 MCP（OAuth 登录），并随附 12 项官方工作流技能
+  en: Initial release with the official hosted Notion MCP server (OAuth) and 12 official workflow skills
+engines:
+  primus: ">=0.2.5"
+icon: icon.svg
+mcp:
+  transport: http
+  url: https://mcp.notion.com/mcp
+  auth: oauth
