@@ -1,0 +1,20 @@
+title:
+  zh: Linear
+  en: Linear
+description:
+  zh: 连接 Linear 官方远程 MCP，查询、创建与更新问题、项目、迭代周期与文档
+  en: Connect to the official hosted Linear MCP server to search, create, and update issues, projects, cycles, and documents
+category: dev
+labels:
+  - featured
+version: 1.0.0
+changelog:
+  zh: 首次上架：接入 Linear 官方远程 MCP（OAuth 登录），并随附官方 Linear Workspace 技能
+  en: Initial release with the official hosted Linear MCP server (OAuth) and official Linear Workspace skill
+engines:
+  primus: ">=0.2.5"
+icon: icon.svg
+mcp:
+  transport: http
+  url: https://mcp.linear.app/mcp
+  auth: oauth

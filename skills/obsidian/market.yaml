@@ -1,0 +1,14 @@
+title:
+  zh: Obsidian
+  en: Obsidian
+description:
+  zh: 读写 Obsidian Markdown、Bases 数据库视图、JSON Canvas 白板，并通过官方 Obsidian CLI 管理本地知识库
+  en: Create and edit Obsidian Flavored Markdown, Bases, JSON Canvas files, and manage local vaults via the official Obsidian CLI
+category: writing
+labels:
+  - featured
+version: 1.0.0
+changelog:
+  zh: 首次上架：合并 Obsidian 官方 4 项核心能力（Markdown、Bases、JSON Canvas、官方 CLI）
+  en: Initial release combining 4 official Obsidian core guides (Markdown, Bases, JSON Canvas, and official CLI)
+icon: icon.png
