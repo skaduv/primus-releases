@@ -1,8 +1,3 @@
----
-name: obsidian-bases
-description: Create and edit Obsidian Bases (.base files) with views, filters, formulas, and summaries. Use when working with .base files, creating database-like views of notes, or when the user mentions Bases, table views, card views, kanban boards, filters, or formulas in Obsidian.
----
-
 # Obsidian Bases Skill
 
 ## Workflow
@@ -186,7 +181,7 @@ formulas:
 
 ## Key Functions
 
-Most commonly used functions. For the complete reference of all types (Date, String, Number, List, File, Link, Object, RegExp), see [FUNCTIONS_REFERENCE.md](references/FUNCTIONS_REFERENCE.md).
+Most commonly used functions. For the complete reference of all types (Date, String, Number, List, File, Link, Object, RegExp), see [FUNCTIONS_REFERENCE.md](bases/FUNCTIONS_REFERENCE.md).
 
 | Function | Signature | Description |
 |----------|-----------|-------------|
@@ -598,4 +593,4 @@ formulas:
 - [Functions](https://help.obsidian.md/bases/functions)
 - [Views](https://help.obsidian.md/bases/views)
 - [Formulas](https://help.obsidian.md/formulas)
-- [Complete Functions Reference](references/FUNCTIONS_REFERENCE.md)
+- [Complete Functions Reference](bases/FUNCTIONS_REFERENCE.md)
