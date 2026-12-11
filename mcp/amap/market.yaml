@@ -1,0 +1,29 @@
+title:
+  zh: 高德地图
+  en: AMap Maps
+description:
+  zh: 接入高德开放平台 Web 服务，支持地点搜索、周边检索、地理编码、天气查询与驾车/步行/骑行/公交路径规划
+  en: Search POIs, geocode addresses, query weather, and plan driving, walking, cycling, and transit routes via AMap Web Service APIs
+category: life
+labels:
+  - featured
+version: 1.0.0
+changelog:
+  zh: 首次上架：基于高德官方 MCP 整理为零依赖本地 stdio 服务，提供 12 项位置、搜索、天气与路径规划工具
+  en: Initial release of a zero-dependency local stdio MCP server adapted from the official AMap MCP server with 12 location, search, weather, and routing tools
+engines:
+  primus: ">=0.1.7"
+icon: icon.svg
+runtime: node
+entry: index.mjs
+env:
+  AMAP_MAPS_API_KEY:
+    label:
+      zh: 高德 Web 服务 Key
+      en: AMap Web Service API Key
+    description:
+      zh: 在高德开放平台控制台创建应用并添加「Web 服务」类型的 Key（明文保存在本机）
+      en: Create a "Web Service" API key in the AMap Open Platform console (stored in plaintext locally)
+    required: true
+    secret: true
+    helpUrl: https://console.amap.com/dev/key/app

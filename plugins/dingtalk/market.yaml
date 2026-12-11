@@ -1,0 +1,17 @@
+title:
+  zh: 钉钉（机器人）
+description:
+  zh: 扫码一键创建或绑定钉钉机器人，通过本人配对后在钉钉私聊中收发文字与图片，随时与乾元对话
+category: office
+labels:
+  - featured
+version: 1.0.0
+changelog:
+  zh: 首次上架：支持扫码一键创建钉钉机器人、首条私聊配对锁定本人身份、Stream 长连接收发文字与图片
+engines:
+  primus: ">=0.3.0"
+icon: icon.svg
+channel:
+  runtime: node
+  entry: channel/index.js
+  auth: qr

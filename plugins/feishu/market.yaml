@@ -1,0 +1,17 @@
+title:
+  zh: 飞书（机器人）
+description:
+  zh: 扫码一键创建或绑定个人飞书机器人，在飞书 / Lark 中收发文字与图片，随时与乾元对话
+category: office
+labels:
+  - featured
+version: 1.0.0
+changelog:
+  zh: 首次上架：支持扫码一键创建个人飞书机器人、WebSocket 长连接收发文字与图片，自动兼容飞书与 Lark 国际版
+engines:
+  primus: ">=0.3.0"
+icon: icon.svg
+channel:
+  runtime: node
+  entry: channel/index.js
+  auth: qr

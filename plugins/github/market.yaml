@@ -1,0 +1,31 @@
+title:
+  zh: GitHub
+  en: GitHub
+description:
+  zh: 连接 GitHub 官方远程 MCP，管理仓库、代码检索、Issue、Pull Request、Actions 与安全告警
+  en: Connect to the official hosted GitHub MCP server to manage repositories, code search, issues, pull requests, Actions, and security alerts
+category: dev
+labels:
+  - featured
+version: 1.0.0
+changelog:
+  zh: 首次上架：接入 GitHub 官方远程 MCP（PAT 请求头认证），并随附 17 项官方工作流技能
+  en: Initial release with the official hosted GitHub MCP server (PAT header auth) and 17 official workflow skills
+engines:
+  primus: ">=0.2.5"
+icon: icon.svg
+mcp:
+  transport: http
+  url: https://api.githubcopilot.com/mcp/
+  auth: apiKey
+  headers:
+    Authorization:
+      label:
+        zh: Authorization 请求头（Bearer + GitHub PAT）
+        en: Authorization Header (Bearer + GitHub PAT)
+      description:
+        zh: 填写完整的授权请求头值，格式为 Bearer ghp_xxx 或 Bearer github_pat_xxx（须包含开头的 Bearer 与空格；明文保存在本机）
+        en: Enter the full header value as "Bearer ghp_xxx" or "Bearer github_pat_xxx" (include the "Bearer " prefix; stored in plaintext locally)
+      required: true
+      secret: true
+      helpUrl: https://github.com/settings/personal-access-tokens/new
